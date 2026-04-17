@@ -53,6 +53,7 @@ docs/_build/
 *.pth
 data
 src/checkpoints
+src/models/smplx
 
 # examples
 tmp
@@ -62,3 +63,4 @@ command
 *.pkl
 *.npy
 *.npz
+*.sh
