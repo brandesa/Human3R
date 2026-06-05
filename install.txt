@@ -2,12 +2,12 @@
 conda create -n human3r python=3.11 cmake -y
 conda activate human3r
 conda install -c nvidia cuda-toolkit -y 
-pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu132
+pip install --pre torch torchvision torchaudio --extra-index-url https://download.pytorch.org/whl/nightly/cu132
 pip install -r requirements.txt
 pip install --no-build-isolation git+https://github.com/mattloper/chumpy@9b045ff5d6588a24a0bab52c83f032e2ba433e17
 conda install 'llvm-openmp<16' -y
 conda install -c conda-forge gcc_linux-64 gxx_linux-64 -y
-
+pip install git+https://github.com/nerfstudio-project/gsplat.git
 
 # Install Docker 
 # Add Docker's official GPG key:
