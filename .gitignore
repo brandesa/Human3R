@@ -64,3 +64,5 @@ command
 *.npy
 *.npz
 *.sh
+.vscode
+logs/

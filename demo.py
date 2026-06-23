@@ -29,6 +29,7 @@ from copy import deepcopy
 from add_ckpt_path import add_path_to_dust3r
 import imageio.v2 as iio
 import roma
+import rerun as rr
 
 # Set random seed for reproducibility.
 random.seed(42)
@@ -87,6 +88,11 @@ def parse_args():
         help="Save output results.",
     )
     parser.add_argument(
+        "--save_all",
+        action="store_true",
+        help="Save all output results in one file per modality.",
+    )
+    parser.add_argument(
         "--render",
         action="store_true",
         help="Save smpl mesh projection.",
@@ -142,6 +148,11 @@ def parse_args():
         type=int,
         default=10,
         help="Mask morphology for the viewer",
+    )
+    parser.add_argument(
+        "--rerun",
+        action="store_true",
+        help="Whether to log to rerun.",
     )
     return parser.parse_args()
 
@@ -279,7 +290,7 @@ def prepare_input(
 
 def prepare_output(
         outputs, outdir, revisit=1, use_pose=True, 
-        save=False, render=False, render_video=False, img_res=None, subsample=1):
+        save=False, save_all=False, render=False, render_video=False, img_res=None, subsample=1, rerun=False):
     """
     Process inference outputs to generate point clouds and camera parameters for visualization.
 
@@ -288,6 +299,7 @@ def prepare_output(
         revisit (int): Number of revisits per view.
         use_pose (bool): Whether to transform points using camera pose.
         save (bool): Whether to save output results.
+        save_all (bool): Whether to save all output results.
         render (bool): Whether to save smpl mesh projection.
         render_video (bool): Whether to save smpl mesh projection video.
     """
@@ -398,7 +410,7 @@ def prepare_output(
     # K_mhmr = [output.get(
     #     "K_mhmr", torch.empty(1,0,3))[0] for output in outputs["views"]]
         
-    if render or save:
+    if render or save or save_all:
         smpl_scores = [
             output.get("smpl_scores", torch.zeros(1, H, W, 1))[...,0] for output in outputs["pred"]]
         if img_res is not None:
@@ -501,6 +513,7 @@ def prepare_output(
                 expression=smpl_expression[f_id].numpy() if smpl_expression[f_id] is not None else None
             )
 
+
         # Save smpl projection
         if render:
             os.makedirs(os.path.join(outdir, "color_smpl"), exist_ok=True)
@@ -508,6 +521,183 @@ def prepare_output(
                 os.path.join(outdir, "color_smpl", f"{f_id:06d}.png"),
                 color_smpl,
             )
+
+    #Save one file per modality
+    if save_all:
+        #mkdir if not exist
+        os.makedirs(outdir, exist_ok=True)
+        np.save(os.path.join(outdir, "depth.npy"), depths_tosave.numpy())
+        np.save(os.path.join(outdir, "conf.npy"), conf_self_tosave.numpy())
+        np.savez(
+            os.path.join(outdir, "camera.npz"),
+            pose=cam2world_tosave.numpy(),
+            intrinsics=intrinsics_tosave.numpy(),
+        )
+
+        root_orient_rotvec = torch.cat(smpl_rotvec)[:, 0, :].view(B, -1) #smpl root orient 
+        root_transl = torch.cat(smpl_transl).view(B, -1) #smpl root transl
+        root_orient_mat = roma.rotvec_to_rotmat(root_orient_rotvec).view(B, 3, 3)
+
+        # transform body pose from camera to world coordinates
+        root_pose = torch.eye(4).unsqueeze(0).repeat(B, 1, 1)
+        root_pose[:, :3, :3] = root_orient_mat
+        root_pose[:, :3, 3] = root_transl
+        root_pose_world = torch.einsum('bij,bjk->bik', cam2world_tosave, root_pose)
+
+        #change world coordinates from z-down to y-up
+        z2y = torch.tensor([[1, 0, 0, 0],
+                            [0, 0, 1, 0],
+                            [0, -1, 0, 0],
+                            [0, 0, 0, 1]], dtype=torch.float32)
+        z2y_inv = z2y.T 
+        root_pose_world_rot = z2y @ root_pose_world  
+        root_orient_world_rotvec = roma.rotmat_to_rotvec(root_pose_world_rot[:, :3, :3])
+        root_pose_world_up = z2y @ root_pose_world @ z2y_inv
+        root_transl_world = root_pose_world_up[:, :3, 3]
+
+        ###
+        # # #change world coordinates from y-down to y-up
+        # y2y = torch.tensor([[1, 0, 0, 0],
+        #                     [0, -1, 0, 0],
+        #                     [0, 0, -1, 0],
+        #                     [0, 0, 0, 1]], dtype=torch.float32).repeat(B, 1, 1)
+        # y2y_inv = y2y.transpose(1, 2)
+        # root_pose_world_rot = y2y @ root_pose_world  
+        # root_orient_world_rotvec = roma.rotmat_to_rotvec(root_pose_world_rot[:, :3, :3])
+        # root_pose_world_up = torch.einsum('bij,bjk,bkl->bil', y2y, root_pose_world, y2y_inv)
+        
+        # # 2. Safely extract your smooth rotations and translations
+        # root_transl_world = root_pose_world_up[:, :3, 3]
+
+        #without changing world coordinates
+        # root_orient_world_rotvec = roma.rotmat_to_rotvec(root_pose_world[:, :3, :3])
+        # root_transl_world = root_pose_world[:, :3, 3]
+        ###
+
+        ## SONIC output ###
+        #get smpl body pose and shape
+        body_pose = torch.cat(smpl_rotvec)[:, 1:24, :].view(B, -1) #smpl body pose only
+        poses = torch.cat([root_orient_world_rotvec, body_pose], dim=1) #smpl pose (root orient + body pose)
+        betas = torch.zeros(16)
+        betas[0:10] = torch.cat(smpl_shape)[0] #smpl shape 
+        fps = 30 #TODO - to be generalized
+
+
+        np.savez(
+            os.path.join(outdir, "smpl.npz"),
+            scores=torch.cat(smpl_scores).numpy(),
+            msk=torch.cat(msks).numpy() if has_mask else None,
+            betas=betas.numpy(),
+            root_orient=root_orient_world_rotvec.numpy(),  #torch.cat(smpl_rotvec)[:, 0, :].numpy(),
+            poses=poses.numpy(),
+            trans=root_transl_world.numpy(),  #torch.cat(smpl_transl).numpy(),
+            expression=torch.stack(smpl_expression).numpy() if smpl_expression[0] is not None else None,
+            gender="neutral",
+            mocap_frame_rate=fps,
+        )
+
+
+        ### GMR output ###
+        # #get smpl body pose and shape
+        # body_pose = torch.cat(smpl_rotvec)[:, 1:22, :].view(B, -1) #smpl body pose only
+        # betas = torch.zeros(16)
+        # betas[0:10] = torch.cat(smpl_shape)[0] #smpl shape 
+        # fps = 30 #TODO - to be generalized
+        
+        # print(f"30 steps translation: {root_transl_world[::10]}")
+        # print(root_pose_world[::10,:3,3])
+
+
+        # np.savez(
+        #     os.path.join(outdir, "smpl_no.npz"),
+        #     scores=torch.cat(smpl_scores).numpy(),
+        #     msk=torch.cat(msks).numpy() if has_mask else None,
+        #     betas=betas.numpy(),
+        #     root_orient=root_orient_world_rotvec.numpy(),  #torch.cat(smpl_rotvec)[:, 0, :].numpy(),
+        #     pose_body=body_pose.numpy(),
+        #     trans=root_transl_world.numpy(),  #torch.cat(smpl_transl).numpy(),
+        #     expression=torch.stack(smpl_expression).numpy() if smpl_expression[0] is not None else None,
+        #     gender="neutral",
+        #     mocap_frame_rate=fps,
+        # )
+        ###
+
+        if rerun: 
+            #run camera pose and root pose to rerun
+            rr.init(outdir, spawn=False)
+            server_uri = rr.serve_grpc(grpc_port=9002, server_memory_limit="100%") #grpc_port=grpc_port, 
+            rr.serve_web_viewer(web_port=9003, connect_to=server_uri, open_browser=True) #web_port=web_port, open_browser=open_browser, 
+
+            #log world coordinate axis 
+            rr.log("world", rr.ViewCoordinates.RIGHT_HAND_Z_UP, static=True)
+            rr.log(
+                "world/xyz",
+                rr.Arrows3D(
+                    vectors=[[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                    colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+                ),
+                static=True,
+            )
+
+
+            #logs trajectory points of the root joint in world coordinates
+            rr.log(
+                "world/root_trajectory",
+                rr.Points3D(
+                    positions=root_transl_world.numpy(),
+                    colors=[255, 255, 0],
+                    # radii=np.full((B, 1), 0.02),
+                ),
+            )
+            rr.log(
+                "world/root_trajectory_2",
+                rr.Points3D(
+                    positions=torch.cat(smpl_rotvec)[:, 0, :].numpy(),
+                    colors=[255, 0, 0],
+                    # radii=np.full((B, 1), 0.02),
+                ),
+            )
+            
+            #cam trahjectory            
+            rr.log( 
+                "world/camera_trajectory",
+                rr.Points3D(
+                    positions=cam2world_tosave[:, :3, 3].numpy(),
+                    colors=[255, 0, 255],
+                    # radii=np.full((B, 1), 0.02),
+                ),
+            )
+            
+
+            # axis_length = 0.5
+            # for i in range(B):
+            #     # Tell Rerun we are moving forward in time on a timeline called "frame"
+            #     rr.set_time("frame", duration=i/60)
+
+            #     # Extract 4x4 matrix for the camera
+            #     cam_mat = cam2world_tosave[i].cpu().numpy() if hasattr(cam2world_tosave[i], 'cpu') else cam2world_tosave[i]
+                
+            #     # Log the camera to a single persistent path
+            #     rr.log(
+            #         "world/camera",
+            #         rr.Transform3D(
+            #             translation=cam_mat[:3, 3],
+            #             mat3x3=cam_mat[:3, :3],
+
+            #         )
+            #     )
+            #     rr.log(
+            #         "world/camera/axis",
+            #         rr.Arrows3D(
+            #             vectors=[[axis_length, 0, 0], [0, axis_length, 0], [0, 0, axis_length]],
+            #             colors=[[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+            #         ),
+            #     )
+
+
+
+
+
 
     if render and render_video:
         print(f"Saving smpl mesh projection to {outdir}...")
@@ -629,6 +819,7 @@ def run_inference(args):
     )
 
     # Process outputs for visualization.
+    output_dir = args.output_dir + "/" + args.seq_path.split('/')[-1]
     print("Preparing output for visualization...")
     (
         pts3ds_other, 
@@ -640,8 +831,8 @@ def run_inference(args):
         smpl_id,
         msks,
         ) = prepare_output(
-        outputs, args.output_dir, 1, True, 
-        args.save, args.render, args.render_video, img_res, args.subsample
+        outputs, output_dir, 1, True, 
+        args.save, args.save_all, args.render, args.render_video, img_res, args.subsample, args.rerun
     )
 
     # Convert tensors to numpy arrays for visualization.
